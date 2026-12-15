@@ -1,11 +1,9 @@
 import os
 import logging
-import json
 from functools import wraps
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-import gspread
-from google.oauth2.service_account import Credentials
+from auth import get_gspread_client
 
 # ==================== ДОСТУП ====================
 ALLOWED_USERS = {
@@ -44,15 +42,7 @@ logger = logging.getLogger(__name__)
 
 # ==================== GOOGLE SHEETS ====================
 def get_spreadsheet():
-    service_account_info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT"])
-    creds = Credentials.from_service_account_info(
-        service_account_info,
-        scopes=[
-            "https://www.googleapis.com/auth/spreadsheets",
-            "https://www.googleapis.com/auth/drive"
-        ]
-    )
-    client = gspread.authorize(creds)
+    client = get_gspread_client()
     return client.open_by_key(SPREADSHEET_ID)
 
 # ==================== КОМАНДЫ ====================
