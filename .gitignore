@@ -2,3 +2,7 @@ service_account.json
 .env
 __pycache__/
 *.pyc
+service_account.json
+.env
+__pycache__/
+*.pyc
