@@ -73,6 +73,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/search <название> — найти\n"
         "/status <название> <статус> — изменить статус\n"
         "/delete <название> — удалить\n"
+        "/stats — сводка по базе\n"
         "/map — ссылка на карту"
     )
 
@@ -168,6 +169,40 @@ async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Delete error: {e}")
         await update.message.reply_text(f"Ошибка: {e}")
 
+@admin_only
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Сводка по базе: статусы, категории и менеджеры."""
+    try:
+        spreadsheet = get_spreadsheet()
+        records = []
+        for ws in spreadsheet.worksheets():
+            records.extend(ws.get_all_records())
+
+        total = len(records)
+        if not total:
+            await update.message.reply_text("📊 База заведений (всего 0)\n\nНет данных")
+            return
+
+        def format_group(title: str, field: str) -> str:
+            counts = {}
+            for r in records:
+                value = str(r.get(field, "")).strip() or "Не указан"
+                counts[value] = counts.get(value, 0) + 1
+            rows = [
+                f"• {value}: {count}"
+                for value, count in sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+            ]
+            return f"{title}:\n" + "\n".join(rows)
+
+        text = f"📊 База заведений (всего {total})"
+        text += "\n\n" + format_group("По статусу", "Status")
+        text += "\n\n" + format_group("По категории", "Категория")
+        text += "\n\n" + format_group("По менеджеру", "Менеджер")
+        await update.message.reply_text(text)
+    except Exception as e:
+        logger.error(f"Stats error: {e}")
+        await update.message.reply_text(f"Ошибка: {e}")
+
 # ==================== ОБРАБОТКА КНОПОК ====================
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
@@ -197,6 +232,7 @@ def main():
     app.add_handler(CommandHandler("search", search_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("delete", delete_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, button_handler))
     
     logger.info("Бот запущен")
