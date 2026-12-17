@@ -188,17 +188,54 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for r in records:
                 value = str(r.get(field, "")).strip() or "Не указан"
                 counts[value] = counts.get(value, 0) + 1
-            rows = [
-                f"• {value}: {count}"
-                for value, count in sorted(counts.items(), key=lambda x: (-x[1], x[0]))
-            ]
+            logger.info(f"Stats {field}: уникальных значений — {len(counts)}")
+            items = sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+            rows = [f"• {value}: {count}" for value, count in items[:10]]
+            rest = items[10:]
+            if rest:
+                rest_total = sum(count for _, count in rest)
+                rows.append(f"• Прочие ({len(rest)}): {rest_total}")
             return f"{title}:\n" + "\n".join(rows)
 
-        text = f"📊 База заведений (всего {total})"
-        text += "\n\n" + format_group("По статусу", "Status")
-        text += "\n\n" + format_group("По категории", "Категория")
-        text += "\n\n" + format_group("По менеджеру", "Менеджер")
-        await update.message.reply_text(text)
+        blocks = [
+            f"📊 База заведений (всего {total})",
+            format_group("По статусу", "Status"),
+            format_group("По категории", "Категория"),
+            format_group("По менеджеру", "Менеджер"),
+        ]
+        text = "\n\n".join(blocks)
+
+        if len(text) <= 3900:
+            await update.message.reply_text(text)
+            return
+
+        # Разбиваем по блокам, слишком длинный блок — по строкам
+        parts = []
+        current = ""
+        for block in blocks:
+            if len(block) > 3900:
+                if current:
+                    parts.append(current)
+                    current = ""
+                for line in block.split("\n"):
+                    candidate = f"{current}\n{line}" if current else line
+                    if len(candidate) > 3900 and current:
+                        parts.append(current)
+                        current = line
+                    else:
+                        current = candidate
+                continue
+            candidate = f"{current}\n\n{block}" if current else block
+            if len(candidate) > 3900 and current:
+                parts.append(current)
+                current = block
+            else:
+                current = candidate
+        if current:
+            parts.append(current)
+
+        for part in parts:
+            await update.message.reply_text(part)
     except Exception as e:
         logger.error(f"Stats error: {e}")
         await update.message.reply_text(f"Ошибка: {e}")
