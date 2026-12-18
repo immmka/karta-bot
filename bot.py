@@ -38,6 +38,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # ==================== GOOGLE SHEETS ====================
@@ -258,6 +259,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif text == "❓ Помощь":
         await help_cmd(update, context)
 
+async def on_error(update, context):
+    logger.error(f"Unhandled: {context.error}")
+
 # ==================== MAIN ====================
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
@@ -271,6 +275,7 @@ def main():
     app.add_handler(CommandHandler("delete", delete_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, button_handler))
+    app.add_error_handler(on_error)
     
     logger.info("Бот запущен")
     app.run_polling()
