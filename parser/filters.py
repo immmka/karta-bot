@@ -1,9 +1,11 @@
 # Фильтры заведений: категория, регион, исключения.
+import os
 import re
 
 from .normalize import Venue, clean_text
 
 ALLOWED_CATEGORIES = ("Бар", "Клуб", "Ресторан", "Кафе", "Кибер-лаундж")
+MOSCOW_TG_CHANNELS = ("raidedrests", "vkusonomika", "sysoevfm")
 
 MO_CITIES = (
     "балашиха", "богородский", "бронницы", "власиха", "воскресенск",
@@ -88,8 +90,35 @@ RESTAURANT_WORDS = (
 )
 
 
+CLOSURE_RE = re.compile(
+    r"🚫|"
+    r"(?<![а-яa-z])закрыл(?:ось|ся|ась|и|а|о)?(?![а-яa-z])|"
+    r"(?<![а-яa-z])закрыт(?:о|а|ы)?(?![а-яa-z])|"
+    r"(?<![а-яa-z])закрыти[ея](?![а-яa-z])|"
+    r"#закрыто|"
+    r"(?<![а-яa-z])навсегда(?![а-яa-z])|"
+    r"прекратил[аио]?\s+работу",
+    re.IGNORECASE,
+)
+OPENING_RE = re.compile(
+    r"(?<![а-яa-z])открыл(?:ось|ся|ась|и|а|о)?(?![а-яa-z])|"
+    r"(?<![а-яa-z])открыти[ея](?![а-яa-z])|"
+    r"(?<![а-яa-z])нов(?:ое|ый|ая|ые|ого|ой)(?![а-яa-z])|"
+    r"скоро\s+открытие",
+    re.IGNORECASE,
+)
+
+
 def _low(value: str) -> str:
     return clean_text(value).lower().replace("ё", "е")
+
+
+def is_closure(text: str) -> bool:
+    return bool(CLOSURE_RE.search(_low(text)))
+
+
+def is_opening(text: str) -> bool:
+    return bool(OPENING_RE.search(_low(text)))
 
 
 def _has_word(text: str, word: str) -> bool:
@@ -115,6 +144,26 @@ def _is_restoclub_msk(source: str, url: str) -> bool:
     return "restoclub" in text and "/msk" in text
 
 
+def _moscow_tg_channels() -> tuple[str, ...]:
+    channels = set(MOSCOW_TG_CHANNELS)
+    env_value = os.getenv("PARSER_TELEGRAM_CHANNELS", "").strip()
+    if env_value:
+        channels.update(
+            part.strip().lstrip("@").lower()
+            for part in env_value.split(",")
+            if part.strip()
+        )
+    return tuple(channels)
+
+
+def _is_moscow_tg(source: str, url: str) -> bool:
+    text = f"{source} {url}".lower()
+    return any(
+        f"@{channel}" in text or f"t.me/{channel}" in text
+        for channel in _moscow_tg_channels()
+    )
+
+
 def is_allowed_region(address: str, source: str = "", url: str = "") -> bool:
     low_addr = _low(address)
     if not low_addr:
@@ -129,8 +178,9 @@ def is_allowed_region(address: str, source: str = "", url: str = "") -> bool:
         return True
     if any(_has_word(low_addr, city) for city in MO_CITIES):
         return True
-    # Для restoclub (/msk/) регион Москва по умолчанию, если другой город не указан.
-    return _is_restoclub_msk(source, url)
+    # Для restoclub (/msk/) и московских TG-каналов регион Москва по умолчанию,
+    # если другой город не указан явно.
+    return _is_restoclub_msk(source, url) or _is_moscow_tg(source, url)
 
 
 def classify_category(
@@ -166,6 +216,8 @@ def classify_category(
 def filter_venue(venue: Venue) -> tuple[bool, str]:
     if not clean_text(venue.name):
         return False, "нет названия"
+    if is_closure(f"{venue.name} {venue.notes}"):
+        return False, "closure"
     if not clean_text(venue.address):
         note = clean_text(venue.notes)
         venue.notes = f"{note}; region_unknown" if note else "region_unknown"
