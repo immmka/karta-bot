@@ -1,9 +1,26 @@
 import os
+import asyncio
 import logging
+from datetime import datetime
 from functools import wraps
-from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram import (
+    Update,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    filters,
+    ContextTypes,
+)
 from auth import get_gspread_client
+from parser.cli import collect_for_preview, format_preview, append_venues
+from parser.scheduler import setup_scheduler
 
 # ==================== ДОСТУП ====================
 ALLOWED_USERS = {
@@ -75,7 +92,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/status <название> <статус> — изменить статус\n"
         "/delete <название> — удалить\n"
         "/stats — сводка по базе\n"
-        "/map — ссылка на карту"
+        "/map — ссылка на карту\n"
+        "/parse — сухой прогон парсера (превью)\n"
+        "/parse_apply — записать последнюю превью-партию"
     )
 
 @admin_only
@@ -241,6 +260,104 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Stats error: {e}")
         await update.message.reply_text(f"Ошибка: {e}")
 
+# ==================== ПАРСЕР ====================
+def _env_int(name: str, default: int | None) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Некорректное значение %s=%r, использую %s", name, raw, default)
+        return default
+    return value if value > 0 else None
+
+@admin_only
+async def parse_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Сухой прогон парсера и превью в чат."""
+    if context.bot_data.get("parser_running"):
+        await update.message.reply_text("⏳ Парсер уже выполняется, подожди")
+        return
+    context.bot_data["parser_running"] = True
+    msg = await update.message.reply_text("⏳ Парсер запущен (dry-run)...")
+    try:
+        sources = os.getenv("PARSER_SOURCES", "all")
+        limit = _env_int("PARSER_LIMIT", 50)
+        since_days = _env_int("PARSER_SINCE_DAYS", None)
+        venues, stats = await asyncio.to_thread(
+            collect_for_preview,
+            source=sources,
+            limit=limit,
+            since_days=since_days,
+        )
+        context.bot_data["parser_last_preview"] = {
+            "venues": venues,
+            "stats": stats,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        chunks = format_preview(
+            venues, stats, title="🧪 Парсер (dry-run, без записи)"
+        )
+        if venues:
+            chunks.append("Чтобы записать эту партию: /parse_apply")
+        await msg.edit_text(chunks[0])
+        for chunk in chunks[1:]:
+            await update.message.reply_text(chunk)
+    except Exception as e:
+        logger.error(f"Parse error: {e}")
+        await msg.edit_text(f"Ошибка парсера: {e}")
+    finally:
+        context.bot_data.pop("parser_running", None)
+
+@admin_only
+async def parse_apply_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Запрос подтверждения записи последней превью-партии."""
+    preview = context.bot_data.get("parser_last_preview")
+    if not preview or not preview.get("venues"):
+        await update.message.reply_text(
+            "Нет превью-партии. Сначала выполни /parse"
+        )
+        return
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Записать", callback_data="parser:apply"),
+        InlineKeyboardButton("❌ Отмена", callback_data="parser:cancel"),
+    ]])
+    await update.message.reply_text(
+        f"Записать в таблицу {len(preview['venues'])} записей?",
+        reply_markup=keyboard,
+    )
+
+async def parser_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None:
+        return
+    if query.from_user.id not in ALLOWED_USERS:
+        await query.answer("⛔ Доступ запрещён", show_alert=True)
+        return
+    await query.answer()
+    if query.data == "parser:cancel":
+        context.bot_data.pop("parser_last_preview", None)
+        await query.edit_message_text("Отменено")
+        return
+    if query.data != "parser:apply":
+        return
+    preview = context.bot_data.pop("parser_last_preview", None)
+    if not preview or not preview.get("venues"):
+        await query.edit_message_text("Превью устарело или пусто")
+        return
+    if context.bot_data.get("parser_running"):
+        await query.edit_message_text("⏳ Парсер уже выполняется, подожди")
+        return
+    context.bot_data["parser_running"] = True
+    try:
+        added = await asyncio.to_thread(append_venues, preview["venues"])
+        await query.edit_message_text(f"✅ Записано строк: {added}")
+    except Exception as e:
+        logger.error(f"Parse apply error: {e}")
+        await query.edit_message_text(f"Ошибка записи: {e}")
+    finally:
+        context.bot_data.pop("parser_running", None)
+
 # ==================== ОБРАБОТКА КНОПОК ====================
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
@@ -274,8 +391,12 @@ def main():
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("delete", delete_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("parse", parse_cmd))
+    app.add_handler(CommandHandler("parse_apply", parse_apply_cmd))
+    app.add_handler(CallbackQueryHandler(parser_callback, pattern=r"^parser:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, button_handler))
     app.add_error_handler(on_error)
+    setup_scheduler(app, ALLOWED_USERS)
     
     logger.info("Бот запущен")
     app.run_polling()
