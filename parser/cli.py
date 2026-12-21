@@ -58,6 +58,17 @@ def _inc(mapping: dict, key: str, amount: int = 1) -> None:
     mapping[key] = mapping.get(key, 0) + amount
 
 
+def recount_accepted(stats: dict, venues: Iterable[Venue]) -> dict:
+    """Пересчитывает итоги и категории только по прошедшим фильтры/дедуп записям."""
+    passed = list(venues)
+    categories: dict[str, int] = {}
+    for venue in passed:
+        _inc(categories, venue.category or "без категории")
+    stats["accepted"] = len(passed)
+    stats["categories"] = categories
+    return stats
+
+
 def _iter_source(src: str, since_days: int | None) -> Iterator[Venue]:
     if src == "restoclub":
         from .sources import restoclub
@@ -137,6 +148,7 @@ def collect_for_preview(
             limit if limit and limit > 0 else None,
         )
     )
+    recount_accepted(stats, venues)
     return venues, stats
 
 
@@ -208,7 +220,8 @@ def format_preview(
     if title:
         lines.append(title)
     if stats is not None:
-        lines.extend(format_stats(stats).splitlines())
+        preview_stats = recount_accepted(dict(stats), venues)
+        lines.extend(format_stats(preview_stats).splitlines())
     lines.append("")
     if venues:
         lines.extend(format_venue_lines(venues))
