@@ -110,6 +110,11 @@ def is_excluded(name: str, text: str = "") -> bool:
     return False
 
 
+def _is_restoclub_msk(source: str, url: str) -> bool:
+    text = f"{source} {url}".lower()
+    return "restoclub" in text and "/msk" in text
+
+
 def is_allowed_region(address: str, source: str = "", url: str = "") -> bool:
     low_addr = _low(address)
     if not low_addr:
@@ -122,7 +127,10 @@ def is_allowed_region(address: str, source: str = "", url: str = "") -> bool:
     )
     if any(_has_word(low_addr, marker) for marker in markers):
         return True
-    return any(_has_word(low_addr, city) for city in MO_CITIES)
+    if any(_has_word(low_addr, city) for city in MO_CITIES):
+        return True
+    # Для restoclub (/msk/) регион Москва по умолчанию, если другой город не указан.
+    return _is_restoclub_msk(source, url)
 
 
 def classify_category(
@@ -156,8 +164,12 @@ def classify_category(
 
 
 def filter_venue(venue: Venue) -> tuple[bool, str]:
-    if not clean_text(venue.name) or not clean_text(venue.address):
-        return False, "нет названия или адреса"
+    if not clean_text(venue.name):
+        return False, "нет названия"
+    if not clean_text(venue.address):
+        note = clean_text(venue.notes)
+        venue.notes = f"{note}; region_unknown" if note else "region_unknown"
+        return False, "region_unknown"
     if not is_allowed_region(venue.address, source=venue.notes):
         return False, "регион"
     if is_excluded(venue.name, venue.notes):

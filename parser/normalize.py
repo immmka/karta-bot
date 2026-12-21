@@ -1,12 +1,32 @@
 # Нормализация данных заведений.
 import hashlib
 import html
+import json
+import logging
+import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import requests
+
+logger = logging.getLogger(__name__)
 MSK = ZoneInfo("Europe/Moscow")
+
+GEO_CACHE_PATH = Path(__file__).resolve().parent / "geocache.json"
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_USER_AGENT = os.getenv(
+    "PARSER_NOMINATIM_USER_AGENT",
+    "karta-bot/1.0 (https://immmka.github.io/khm/)",
+)
+GEOCODE_MIN_INTERVAL = 1.0
+_geocache: dict[str, dict] | None = None
+_geocache_lock = threading.Lock()
+_last_geocode_at = 0.0
 
 
 @dataclass
@@ -90,6 +110,103 @@ def normalize_address(value: str) -> str:
 def venue_key(name: str, address: str) -> str:
     raw = f"{normalize_name(name)}\x00{normalize_address(address)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _load_geocache() -> dict[str, dict]:
+    global _geocache
+    if _geocache is not None:
+        return _geocache
+    if GEO_CACHE_PATH.exists():
+        try:
+            data = json.loads(GEO_CACHE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _geocache = data
+                return _geocache
+            logger.warning("Кэш геокодера повреждён, начинаю заново")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось прочитать %s: %s", GEO_CACHE_PATH, exc)
+    _geocache = {}
+    return _geocache
+
+
+def _save_geocache(cache: dict[str, dict]) -> None:
+    try:
+        GEO_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = GEO_CACHE_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(
+            json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        tmp_path.replace(GEO_CACHE_PATH)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Не удалось сохранить кэш геокодера: %s", exc)
+
+
+def geocode_address(address: str) -> tuple[str, str] | None:
+    """Геокодирование через Nominatim: 1 запрос/сек, кэш в parser/geocache.json."""
+    global _last_geocode_at
+    query = clean_text(address)
+    if not query:
+        return None
+    key = normalize_address(query) or query.lower()
+
+    with _geocache_lock:
+        cache = _load_geocache()
+        cached = cache.get(key)
+        if isinstance(cached, dict):
+            if cached.get("status") == "ok" and cached.get("lat") and cached.get("lng"):
+                return str(cached["lat"]), str(cached["lng"])
+            return None
+
+        params = {
+            "q": query,
+            "format": "jsonv2",
+            "limit": 1,
+            "addressdetails": 0,
+            "accept-language": "ru",
+        }
+        headers = {
+            "User-Agent": NOMINATIM_USER_AGENT,
+            "Accept": "application/json",
+        }
+        result: dict = {"status": "failed", "query": query}
+        try:
+            for attempt in range(3):
+                wait = GEOCODE_MIN_INTERVAL - (time.monotonic() - _last_geocode_at)
+                if wait > 0:
+                    time.sleep(wait)
+                response = requests.get(
+                    NOMINATIM_URL,
+                    params=params,
+                    headers=headers,
+                    timeout=10,
+                )
+                _last_geocode_at = time.monotonic()
+                if response.status_code == 429 or response.status_code >= 500:
+                    if attempt < 2:
+                        time.sleep(2 ** attempt)
+                        continue
+                response.raise_for_status()
+                data = response.json()
+                if isinstance(data, list) and data:
+                    lat = str(data[0].get("lat") or "").strip()
+                    lng = str(data[0].get("lon") or "").strip()
+                    if lat and lng:
+                        result = {
+                            "status": "ok",
+                            "lat": lat,
+                            "lng": lng,
+                            "query": query,
+                        }
+                break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Nominatim не геокодировал %r: %s", query, exc)
+
+        cache[key] = result
+        _save_geocache(cache)
+        if result["status"] == "ok":
+            return str(result["lat"]), str(result["lng"])
+        return None
 
 
 def extract_phone(text: str) -> str:

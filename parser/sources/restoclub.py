@@ -9,7 +9,13 @@ from bs4 import BeautifulSoup
 
 from ..filters import classify_category
 from ..http import CaptchaBlocked, FetchError, RobotsDisallowed, get_session
-from ..normalize import Venue, clean_text, extract_phone, today_msk
+from ..normalize import (
+    Venue,
+    clean_text,
+    extract_phone,
+    geocode_address,
+    today_msk,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +121,70 @@ def _extract_dom_fallback(html: str) -> list[dict]:
     return items
 
 
+DETAIL_TYPES = {
+    "Restaurant",
+    "BarOrPub",
+    "CafeOrCoffeeShop",
+    "NightClub",
+    "FoodEstablishment",
+    "LocalBusiness",
+}
+
+
+def _fetch_detail_fields(url: str) -> dict[str, str]:
+    """Телефон и координаты со страницы заведения restoclub (JSON-LD + tel:)."""
+    result = {"phone": "", "lat": "", "lng": ""}
+    if not re.match(r"https?://(?:www\.)?restoclub\.ru/", url):
+        return result
+    try:
+        html = get_session().get(url)
+    except RobotsDisallowed as exc:
+        logger.warning("Restoclub: карточка %s пропущена: %s", url, exc)
+        return result
+    except CaptchaBlocked as exc:
+        logger.error("Restoclub: капча на карточке %s: %s", url, exc)
+        return result
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Restoclub: не удалось открыть карточку %s: %s", url, exc)
+        return result
+
+    soup = BeautifulSoup(html, "lxml")
+    for script in soup.find_all("script"):
+        script_type = str(script.get("type") or "").lower()
+        if "ld+json" not in script_type:
+            continue
+        raw = script.string or script.get_text() or ""
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        for obj in _iter_ld_objects(data):
+            if not isinstance(obj, dict):
+                continue
+            types = obj.get("@type")
+            if isinstance(types, str):
+                types = [types]
+            if not any(item_type in DETAIL_TYPES for item_type in (types or [])):
+                continue
+            phone = extract_phone(clean_text(obj.get("telephone") or ""))
+            if phone and not result["phone"]:
+                result["phone"] = phone
+            geo = obj.get("geo") if isinstance(obj.get("geo"), dict) else {}
+            lat = clean_text(geo.get("latitude") or "")
+            lng = clean_text(geo.get("longitude") or "")
+            if lat and lng:
+                result["lat"] = lat
+                result["lng"] = lng
+        if result["phone"] and result["lat"] and result["lng"]:
+            break
+
+    if not result["phone"]:
+        tel_link = soup.select_one('a[href^="tel:"]')
+        if tel_link:
+            result["phone"] = extract_phone(str(tel_link.get("href") or ""))
+    return result
+
+
 def _venues_from_items(items: list[dict]) -> Iterator[Venue]:
     for item in items:
         name = clean_text(item.get("name") or "")
@@ -139,6 +209,17 @@ def _venues_from_items(items: list[dict]) -> Iterator[Venue]:
         lng = clean_text(geo.get("longitude") or "")
         phone = extract_phone(clean_text(item.get("telephone") or ""))
         notes = f"restoclub: {url}" if url else "restoclub"
+        if url:
+            details = _fetch_detail_fields(url)
+            phone = phone or details["phone"]
+            lat = lat or details["lat"]
+            lng = lng or details["lng"]
+        if not lat or not lng:
+            coords = geocode_address(address)
+            if coords:
+                lat, lng = coords
+            else:
+                notes = f"{notes}; geocode_failed"
         yield Venue(
             name=name,
             address=address,
