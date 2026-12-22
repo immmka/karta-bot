@@ -1,8 +1,10 @@
 import os
 import asyncio
+import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import wraps
+from pathlib import Path
 from telegram import (
     Update,
     ReplyKeyboardMarkup,
@@ -20,6 +22,13 @@ from telegram.ext import (
 )
 from auth import get_gspread_client
 from parser.cli import collect_for_preview, format_preview, append_venues
+from parser.filters import (
+    classify_region,
+    REGION_MOSCOW,
+    REGION_NEW_MOSCOW,
+    REGION_MO,
+    REGION_UNKNOWN,
+)
 from parser.scheduler import setup_scheduler
 
 # ==================== ДОСТУП ====================
@@ -49,6 +58,9 @@ if not TELEGRAM_TOKEN:
 
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "11nvKladxDSIc1zqJtOQ0_M-KD_su-bR2a1bBQfsN894")
 MAP_URL = "https://immmka.github.io/khm/"
+# Чекпоинт ночного backfill, который пишет parser/cli.py
+STATE_PATH = Path(__file__).resolve().parent / "parser" / "state.json"
+MSK_TZ = timezone(timedelta(hours=3))
 
 # ==================== ЛОГИ ====================
 logging.basicConfig(
@@ -92,6 +104,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/status <название> <статус> — изменить статус\n"
         "/delete <название> — удалить\n"
         "/stats — сводка по базе\n"
+        "/progress — чекпоинт ночного backfill\n"
         "/map — ссылка на карту\n"
         "/parse — сухой прогон парсера (превью)\n"
         "/parse_apply — записать последнюю превью-партию"
@@ -217,10 +230,21 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 rows.append(f"• Прочие ({len(rest)}): {rest_total}")
             return f"{title}:\n" + "\n".join(rows)
 
+        def region_block() -> str:
+            counts = {REGION_MOSCOW: 0, REGION_NEW_MOSCOW: 0, REGION_MO: 0, REGION_UNKNOWN: 0}
+            for r in records:
+                region = classify_region(
+                    str(r.get("Адрес", "")), source=str(r.get("notes", ""))
+                )
+                counts[region] = counts.get(region, 0) + 1
+            rows = [f"• {name}: {count}" for name, count in counts.items()]
+            return "По региону:\n" + "\n".join(rows)
+
         blocks = [
             f"📊 База заведений (всего {total})",
             format_group("По статусу", "Status"),
             format_group("По категории", "Категория"),
+            region_block(),
             format_group("По менеджеру", "Менеджер"),
         ]
         text = "\n\n".join(blocks)
@@ -259,6 +283,88 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error(f"Stats error: {e}")
         await update.message.reply_text(f"Ошибка: {e}")
+
+def _format_checkpoint_time(value: str) -> str:
+    """ISO-время из state.json → «дд.мм.гггг чч:мм МСК»."""
+    if not value:
+        return "—"
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return value
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(MSK_TZ).strftime("%d.%m.%Y %H:%M МСК")
+
+
+def _checkpoint_position(name: str, entry: dict) -> str:
+    """Строка позиции источника: страница restoclub или канал/last_id Telegram."""
+    parts = []
+    if entry.get("last_page") is not None:
+        parts.append(f"страница {entry['last_page']}")
+    if entry.get("next_page") is not None:
+        parts.append(f"далее {entry['next_page']}")
+    if entry.get("channel"):
+        parts.append(f"канал @{entry['channel']}")
+    if entry.get("last_id"):
+        parts.append(f"last_id {entry['last_id']}")
+    if entry.get("next_channel_index") is not None:
+        parts.append(f"канал №{int(entry['next_channel_index']) + 1}")
+    if entry.get("done"):
+        parts.append("завершён")
+    return f"• {name}: " + (", ".join(parts) if parts else "—")
+
+
+@admin_only
+async def progress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показывает чекпоинт backfill из parser/state.json."""
+    if not STATE_PATH.exists():
+        await update.message.reply_text("📍 Чекпоинта нет — backfill ещё не запускался")
+        return
+    try:
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.error(f"Progress read error: {exc}")
+        await update.message.reply_text(f"⚠️ Не удалось прочитать чекпоинт: {exc}")
+        return
+
+    stats = state.get("stats") or {}
+    dry_run = bool(state.get("dry_run"))
+    source = state.get("requested_source") or state.get("source") or "—"
+    written = stats.get("written")
+    if written is None:
+        # Отдельного счётчика записи в старых чекпоинтах нет: в live-режиме
+        # записано примерно столько же, сколько прошло фильтры.
+        written = 0 if dry_run else stats.get("accepted", 0)
+    lines = [
+        "📍 Backfill",
+        f"Источник: {source}",
+        f"Режим: {'dry-run (без записи)' if dry_run else 'запись в таблицу'}",
+        f"Просмотрено: {stats.get('scanned', 0)}",
+        f"Прошло фильтры: {stats.get('accepted', 0)}",
+        f"Записано: {written}",
+        f"Дублей: {stats.get('duplicates', 0)}",
+        f"Отфильтровано: {stats.get('filtered', 0)}",
+    ]
+    categories = stats.get("categories") or {}
+    if categories:
+        top = sorted(categories.items(), key=lambda x: (-x[1], x[0]))
+        lines.append("Категории: " + ", ".join(f"{k}: {v}" for k, v in top))
+    reasons = stats.get("reasons") or {}
+    if reasons:
+        top = sorted(reasons.items(), key=lambda x: (-x[1], x[0]))
+        lines.append("Причины фильтра: " + ", ".join(f"{k}: {v}" for k, v in top))
+    sources = state.get("sources") or {}
+    checkpoints = [
+        _checkpoint_position(name, entry)
+        for name, entry in sorted(sources.items())
+        if isinstance(entry, dict)
+    ]
+    if checkpoints:
+        lines.append("Чекпоинты:")
+        lines.extend(checkpoints)
+    lines.append(f"Обновлено: {_format_checkpoint_time(state.get('updated_at', ''))}")
+    await update.message.reply_text("\n".join(lines))
 
 # ==================== ПАРСЕР ====================
 def _env_int(name: str, default: int | None) -> int | None:
@@ -391,6 +497,7 @@ def main():
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("delete", delete_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("progress", progress_cmd))
     app.add_handler(CommandHandler("parse", parse_cmd))
     app.add_handler(CommandHandler("parse_apply", parse_apply_cmd))
     app.add_handler(CallbackQueryHandler(parser_callback, pattern=r"^parser:"))

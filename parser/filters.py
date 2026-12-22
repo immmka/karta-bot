@@ -31,6 +31,28 @@ OTHER_REGIONS = (
     "тольятти", "ярославль", "рязань", "тула", "калуга", "тверь", "владимир",
 )
 
+# Регионы для /stats и фильтра. Признаки Новой Москвы и Подмосковья
+# приоритетнее префикса «Москва,», который ставит источник.
+REGION_MOSCOW = "Москва"
+REGION_NEW_MOSCOW = "Новая Москва"
+REGION_MO = "Подмосковье"
+REGION_UNKNOWN = "region_unknown"
+
+NEW_MOSCOW_MARKERS = (
+    "новая москва", "тинао", "нао", "троицкий административный округ",
+    "троицк", "коммунарка", "щербинка", "московский", "вороново",
+    "десеновское", "рязановское", "сосенское", "марушкинское",
+    "первомайское", "новофедоровское", "кокошкино", "киевский",
+    "краснопахорское", "михайлово-ярцевское", "филимонковское",
+)
+
+# Признаки Подмосковья. «район» сам по себе не признак: он считается
+# Подмосковьем только вместе с областью/Подмосковьем или городом МО,
+# поэтому «Москва, район Хамовники» остаётся Москвой.
+MO_MARKERS = (
+    "московская обл", "московская область", "подмосковье",
+)
+
 BEAUTY_WORDS = (
     "салон красоты", "салон-красоты", "барбершоп", "barbershop", "парикмахер",
     "маникюр", "педикюр", "ногтев", "косметолог", "спа-салон", "спа салон",
@@ -164,23 +186,45 @@ def _is_moscow_tg(source: str, url: str) -> bool:
     )
 
 
-def is_allowed_region(address: str, source: str = "", url: str = "") -> bool:
+def _has_region_token(text: str, token: str) -> bool:
+    """Название города/признак целиком, не внутри другого слова.
+
+    «Дмитровка» ≠ «Дмитров», «Королёва» ≠ «Королёв», «Серпуховская» ≠ «Серпухов».
+    """
+    return re.search(
+        rf"(?<![a-zа-я]){re.escape(token)}(?![a-zа-я])", text
+    ) is not None
+
+
+def classify_region(address: str, source: str = "", url: str = "") -> str:
+    """Определяет регион адреса: Москва / Новая Москва / Подмосковье / region_unknown.
+
+    Приоритет: Новая Москва → Подмосковье (область, район, города МО) → Москва.
+    Поэтому «Москва, Московская область, Одинцовский район, …» — Подмосковье,
+    несмотря на префикс «Москва,» от источника.
+    """
     low_addr = _low(address)
     if not low_addr:
-        return False
-    if any(_has_word(low_addr, city) for city in OTHER_REGIONS):
-        return False
-    markers = (
-        "москва", "мск", "новая москва", "тинао", "московская обл",
-        "московская область", "подмосковье",
-    )
-    if any(_has_word(low_addr, marker) for marker in markers):
-        return True
-    if any(_has_word(low_addr, city) for city in MO_CITIES):
-        return True
+        return REGION_UNKNOWN
+    if any(_has_region_token(low_addr, city) for city in OTHER_REGIONS):
+        return REGION_UNKNOWN
+    if any(_has_region_token(low_addr, marker) for marker in NEW_MOSCOW_MARKERS):
+        return REGION_NEW_MOSCOW
+    if any(_has_region_token(low_addr, marker) for marker in MO_MARKERS):
+        return REGION_MO
+    if any(_has_region_token(low_addr, city) for city in MO_CITIES):
+        return REGION_MO
+    if _has_region_token(low_addr, "москва") or _has_region_token(low_addr, "мск"):
+        return REGION_MOSCOW
     # Для restoclub (/msk/) и московских TG-каналов регион Москва по умолчанию,
     # если другой город не указан явно.
-    return _is_restoclub_msk(source, url) or _is_moscow_tg(source, url)
+    if _is_restoclub_msk(source, url) or _is_moscow_tg(source, url):
+        return REGION_MOSCOW
+    return REGION_UNKNOWN
+
+
+def is_allowed_region(address: str, source: str = "", url: str = "") -> bool:
+    return classify_region(address, source=source, url=url) != REGION_UNKNOWN
 
 
 def classify_category(
