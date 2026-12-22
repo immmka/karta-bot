@@ -131,9 +131,26 @@ DETAIL_TYPES = {
 }
 
 
-def _fetch_detail_fields(url: str) -> dict[str, str]:
-    """Телефон и координаты со страницы заведения restoclub (JSON-LD + tel:)."""
-    result = {"phone": "", "lat": "", "lng": ""}
+def _as_types(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [str(item) for item in value if isinstance(item, str)]
+    return []
+
+
+def _fetch_detail_info(url: str) -> dict:
+    """Телефон, координаты, адрес и тип со страницы заведения restoclub."""
+    result = {
+        "phone": "",
+        "lat": "",
+        "lng": "",
+        "address": None,
+        "name": "",
+        "type": "",
+        "url": "",
+        "text": "",
+    }
     if not re.match(r"https?://(?:www\.)?restoclub\.ru/", url):
         return result
     try:
@@ -149,6 +166,7 @@ def _fetch_detail_fields(url: str) -> dict[str, str]:
         return result
 
     soup = BeautifulSoup(html, "lxml")
+    text_bits: list[str] = []
     for script in soup.find_all("script"):
         script_type = str(script.get("type") or "").lower()
         if "ld+json" not in script_type:
@@ -161,31 +179,58 @@ def _fetch_detail_fields(url: str) -> dict[str, str]:
         for obj in _iter_ld_objects(data):
             if not isinstance(obj, dict):
                 continue
-            types = obj.get("@type")
-            if isinstance(types, str):
-                types = [types]
-            if not any(item_type in DETAIL_TYPES for item_type in (types or [])):
+            types = _as_types(obj.get("@type"))
+            if not any(item_type in DETAIL_TYPES for item_type in types):
                 continue
+            name = clean_text(obj.get("name") or "")
+            if name and not result["name"]:
+                result["name"] = name
+            address = obj.get("address")
+            if address and not result["address"]:
+                result["address"] = address
             phone = extract_phone(clean_text(obj.get("telephone") or ""))
             if phone and not result["phone"]:
                 result["phone"] = phone
             geo = obj.get("geo") if isinstance(obj.get("geo"), dict) else {}
             lat = clean_text(geo.get("latitude") or "")
             lng = clean_text(geo.get("longitude") or "")
-            if lat and lng:
+            if lat and lng and not result["lat"]:
                 result["lat"] = lat
                 result["lng"] = lng
-        if result["phone"] and result["lat"] and result["lng"]:
-            break
+            if types and not result["type"]:
+                result["type"] = types[0]
+            if obj.get("url") and not result["url"]:
+                result["url"] = clean_text(obj.get("url") or "")
+            cuisine = obj.get("servesCuisine")
+            if isinstance(cuisine, list):
+                text_bits.extend(clean_text(str(x)) for x in cuisine if x)
+            elif cuisine:
+                text_bits.append(clean_text(str(cuisine)))
+            description = clean_text(obj.get("description") or "")
+            if description:
+                text_bits.append(description)
 
     if not result["phone"]:
         tel_link = soup.select_one('a[href^="tel:"]')
         if tel_link:
             result["phone"] = extract_phone(str(tel_link.get("href") or ""))
+    if not result["address"]:
+        addr_el = soup.select_one('[itemprop="streetAddress"], .place-card__address, .place__address')
+        if addr_el is not None:
+            raw_address = clean_text(addr_el.get_text(" ", strip=True))
+            if raw_address:
+                result["address"] = raw_address
+    result["text"] = clean_text(" ".join(part for part in text_bits if part))
     return result
 
 
-def _venues_from_items(items: list[dict]) -> Iterator[Venue]:
+def _fetch_detail_fields(url: str) -> dict[str, str]:
+    """Телефон и координаты со страницы заведения restoclub (JSON-LD + tel:)."""
+    info = _fetch_detail_info(url)
+    return {"phone": info["phone"], "lat": info["lat"], "lng": info["lng"]}
+
+
+def _venues_from_items(items: list[dict], enrich: bool = True) -> Iterator[Venue]:
     for item in items:
         name = clean_text(item.get("name") or "")
         address = _address_from_item(item)
@@ -209,7 +254,7 @@ def _venues_from_items(items: list[dict]) -> Iterator[Venue]:
         lng = clean_text(geo.get("longitude") or "")
         phone = extract_phone(clean_text(item.get("telephone") or ""))
         notes = f"restoclub: {url}" if url else "restoclub"
-        if url:
+        if url and enrich:
             details = _fetch_detail_fields(url)
             phone = phone or details["phone"]
             lat = lat or details["lat"]
@@ -264,3 +309,148 @@ def iter_venues(
             items = _extract_dom_fallback(html)
         logger.info("Restoclub: %s — найдено карточек: %s", url, len(items))
         yield from _venues_from_items(items)
+
+
+def _filter_url(url: str) -> str:
+    if "/search" in url:
+        return url.replace("/search", "/search-filter", 1)
+    return "https://www.restoclub.ru/msk/search-filter"
+
+
+def _cards_from_html(html: str) -> list[dict]:
+    """Достаёт карточки каталога из HTML AJAX-ответа restoclub."""
+    soup = BeautifulSoup(html, "lxml")
+    cards: list[dict] = []
+    seen: set[str] = set()
+    for card in soup.select(".search-place-card"):
+        link = card.select_one('a[href*="/place/"]')
+        href = str(link.get("href") or "") if link else ""
+        slug = clean_text(card.get("data-slug") or "")
+        url = ""
+        if href:
+            url = href if href.startswith("http") else f"https://www.restoclub.ru{href}"
+        elif slug:
+            url = f"https://www.restoclub.ru/msk/place/{slug}"
+        name = clean_text(card.get("data-name") or "")
+        if not name and link is not None:
+            name = clean_text(link.get_text(" ", strip=True))
+        if not name or not url or url in seen:
+            continue
+        seen.add(url)
+        text = clean_text(card.get_text(" ", strip=True))
+        cards.append({"name": name, "url": url, "text": text})
+
+    if not cards:
+        for item in soup.select(".page-search__item"):
+            link = item.select_one('a[href*="/place/"]')
+            if link is None:
+                continue
+            href = str(link.get("href") or "")
+            if not href:
+                continue
+            url = href if href.startswith("http") else f"https://www.restoclub.ru{href}"
+            if url in seen:
+                continue
+            name = clean_text(link.get("data-name") or link.get_text(" ", strip=True))
+            if not name:
+                continue
+            seen.add(url)
+            cards.append(
+                {"name": name, "url": url, "text": clean_text(item.get_text(" ", strip=True))}
+            )
+    return cards
+
+
+def _iter_card_venues(cards: list[dict]) -> Iterator[Venue]:
+    for card in cards:
+        url = card["url"]
+        detail = _fetch_detail_info(url)
+        name = card.get("name") or detail.get("name") or ""
+        address = detail.get("address")
+        if not name or not address:
+            continue
+        description = clean_text(f"{card.get('text', '')} {detail.get('text', '')}")
+        item = {
+            "name": name,
+            "url": detail.get("url") or url,
+            "address": address,
+            "@type": detail.get("type") or "",
+            "telephone": detail.get("phone") or extract_phone(card.get("text", "")),
+            "geo": (
+                {"latitude": detail["lat"], "longitude": detail["lng"]}
+                if detail.get("lat") and detail.get("lng")
+                else {}
+            ),
+            "description": description,
+        }
+        yield from _venues_from_items([item], enrich=False)
+
+
+def iter_backfill_pages(
+    start_url_index: int = 0,
+    start_page: int = 1,
+    max_pages: int | None = None,
+    pause: float = 1.5,
+    urls: list[str] | None = None,
+) -> Iterator[dict]:
+    """Полный обход каталога restoclub через AJAX-пагинацию.
+
+    Каждая страница отдаётся событием с потоковым генератором venues,
+    чтобы можно было сохранять чекпоинт после успешной обработки страницы.
+    """
+    session = get_session()
+    if hasattr(session, "set_pause"):
+        session.set_pause(pause)
+    url_list = _urls(urls)
+    if start_url_index < 0:
+        start_url_index = 0
+    if start_page < 1:
+        start_page = 1
+    pages = 0
+    for url_index in range(start_url_index, len(url_list)):
+        url = url_list[url_index]
+        page = start_page if url_index == start_url_index else 1
+        while True:
+            if max_pages is not None and pages >= max_pages:
+                return
+            data = session.post_json(
+                _filter_url(url),
+                {"page": page, "expertsChoice": False},
+                referer=url,
+            )
+            if data is None:
+                logger.info(
+                    "Restoclub backfill: %s — страница %s: 404, каталог закончился",
+                    url, page,
+                )
+                yield {
+                    "url_index": url_index,
+                    "url": url,
+                    "page": page,
+                    "has_next": False,
+                    "done": url_index == len(url_list) - 1,
+                    "venues": iter(()),
+                }
+                pages += 1
+                break
+            html = data.get("html") if isinstance(data, dict) else ""
+            soup = BeautifulSoup(html or "", "lxml")
+            cards = _cards_from_html(html or "")
+            has_next = bool(cards) and soup.select_one('a[rel="next"]') is not None
+            done = (not has_next) and url_index == len(url_list) - 1
+            logger.info(
+                "Restoclub backfill: %s — страница %s, карточек: %s, дальше: %s",
+                url, page, len(cards), has_next,
+            )
+            yield {
+                "url_index": url_index,
+                "url": url,
+                "page": page,
+                "has_next": has_next,
+                "done": done,
+                "venues": _iter_card_venues(cards),
+            }
+            pages += 1
+            if not has_next:
+                break
+            page += 1

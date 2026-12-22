@@ -18,6 +18,7 @@ USER_AGENT = os.getenv(
 )
 TIMEOUT = 10
 MAX_RETRIES = 3
+MAX_RATE_LIMIT_RETRIES = 8
 PAUSE_MIN = 1.0
 PAUSE_MAX = 2.0
 
@@ -77,18 +78,57 @@ class PoliteSession:
             }
         )
         self._last_request_at = 0.0
+        self._fixed_pause: float | None = None
         self._robots_cache: dict[str, _Robots] = {}
 
+    def set_pause(self, seconds: float | None) -> None:
+        """Фиксированная пауза между запросами (None — случайная 1–2с)."""
+        if seconds is None:
+            self._fixed_pause = None
+        else:
+            self._fixed_pause = max(0.0, float(seconds))
+
+    def _current_pause(self) -> float:
+        if self._fixed_pause is not None:
+            return self._fixed_pause
+        return random.uniform(PAUSE_MIN, PAUSE_MAX)
+
     def _pause(self) -> None:
-        delay = random.uniform(PAUSE_MIN, PAUSE_MAX)
+        delay = self._current_pause()
+        if delay <= 0:
+            return
         elapsed = time.monotonic() - self._last_request_at
         if elapsed < delay:
             time.sleep(delay - elapsed)
 
+    def _increase_pause(self, retry_after: str = "", status: int = 429) -> None:
+        """Увеличивает паузу при 429/квоте, чтобы не долбить сервис."""
+        current = self._fixed_pause if self._fixed_pause is not None else PAUSE_MIN
+        new_pause = max(current * 1.5, current + 1.0)
+        retry = (retry_after or "").strip()
+        if retry.isdigit():
+            new_pause = max(new_pause, min(float(retry), 60.0))
+        new_pause = min(new_pause, 60.0)
+        self._fixed_pause = new_pause
+        logger.warning(
+            "HTTP %s: увеличиваю паузу между запросами до %.1fс", status, new_pause
+        )
+
+    def _rate_limit_wait(self, response: requests.Response, attempt: int) -> float:
+        retry_after = (response.headers.get("Retry-After") or "").strip()
+        wait = min(2 ** attempt, 60.0)
+        if retry_after.isdigit():
+            wait = max(wait, min(float(retry_after), 60.0))
+        if self._fixed_pause is not None:
+            wait = max(wait, self._fixed_pause)
+        return min(wait, 120.0)
+
     def _raw_get(self, url: str, *, retries: int = MAX_RETRIES) -> requests.Response:
-        """GET с таймаутом 10с и 3 ретраями с exponential backoff."""
+        """GET с таймаутом 10с, ретраями с backoff и отдельными повторами при 429."""
         last_error: Exception | None = None
-        for attempt in range(retries + 1):
+        attempt = 0
+        rate_attempt = 0
+        while attempt <= retries:
             self._pause()
             try:
                 response = self.session.get(url, timeout=TIMEOUT)
@@ -96,12 +136,13 @@ class PoliteSession:
             except requests.RequestException as exc:
                 self._last_request_at = time.monotonic()
                 last_error = exc
-                if attempt >= retries:
+                attempt += 1
+                if attempt > retries:
                     break
-                backoff = 2 ** attempt
+                backoff = 2 ** (attempt - 1)
                 logger.warning(
                     "Ошибка запроса %s (%s), повтор %s/%s через %sс",
-                    url, exc, attempt + 1, retries, backoff,
+                    url, exc, attempt, retries, backoff,
                 )
                 time.sleep(backoff)
                 continue
@@ -112,17 +153,32 @@ class PoliteSession:
                 raise CaptchaBlocked(
                     f"Капча/защита на {url} (HTTP {status}); обход не выполняется"
                 )
-            if status == 429 or 500 <= status < 600:
+            if status == 429:
+                last_error = FetchError(f"HTTP 429 для {url}")
+                self._increase_pause(response.headers.get("Retry-After", ""), status=status)
+                if rate_attempt >= MAX_RATE_LIMIT_RETRIES:
+                    break
+                wait = self._rate_limit_wait(response, rate_attempt)
+                rate_attempt += 1
+                logger.warning(
+                    "HTTP 429 для %s, повтор %s/%s через %.1fс (пауза запросов %.1fс)",
+                    url, rate_attempt, MAX_RATE_LIMIT_RETRIES, wait,
+                    self._fixed_pause or 0.0,
+                )
+                time.sleep(wait)
+                continue
+            if 500 <= status < 600:
                 last_error = FetchError(f"HTTP {status} для {url}")
-                if attempt >= retries:
+                attempt += 1
+                if attempt > retries:
                     break
                 retry_after = response.headers.get("Retry-After", "")
-                backoff = 2 ** attempt
+                backoff = 2 ** (attempt - 1)
                 if retry_after.isdigit():
                     backoff = min(max(backoff, int(retry_after)), 30)
                 logger.warning(
                     "HTTP %s для %s, повтор %s/%s через %sс",
-                    status, url, attempt + 1, retries, backoff,
+                    status, url, attempt, retries, backoff,
                 )
                 time.sleep(backoff)
                 continue
@@ -178,6 +234,94 @@ class PoliteSession:
         response = self._raw_get(url)
         response.encoding = response.apparent_encoding or response.encoding
         return response.text
+
+    def post_json(
+        self,
+        url: str,
+        payload: dict,
+        *,
+        referer: str | None = None,
+    ) -> dict | None:
+        """POST JSON с AJAX-заголовками; None — 404 (конец пагинации)."""
+        if not self.can_fetch(url):
+            raise RobotsDisallowed(f"robots.txt запрещает {url}")
+        last_error: Exception | None = None
+        parsed = urllib.parse.urlsplit(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": origin,
+            "Referer": referer or origin,
+        }
+        attempt = 0
+        rate_attempt = 0
+        while attempt <= MAX_RETRIES:
+            self._pause()
+            try:
+                response = self.session.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+                self._last_request_at = time.monotonic()
+            except requests.RequestException as exc:
+                self._last_request_at = time.monotonic()
+                last_error = exc
+                attempt += 1
+                if attempt > MAX_RETRIES:
+                    break
+                backoff = 2 ** (attempt - 1)
+                logger.warning(
+                    "Ошибка POST %s (%s), повтор %s/%s через %sс",
+                    url, exc, attempt, MAX_RETRIES, backoff,
+                )
+                time.sleep(backoff)
+                continue
+
+            status = response.status_code
+            text = response.text if response.content else ""
+            if _looks_like_captcha(status, text):
+                raise CaptchaBlocked(
+                    f"Капча/защита на {url} (HTTP {status}); обход не выполняется"
+                )
+            if status == 404:
+                return None
+            if status == 429:
+                last_error = FetchError(f"HTTP 429 для {url}")
+                self._increase_pause(response.headers.get("Retry-After", ""), status=status)
+                if rate_attempt >= MAX_RATE_LIMIT_RETRIES:
+                    break
+                wait = self._rate_limit_wait(response, rate_attempt)
+                rate_attempt += 1
+                logger.warning(
+                    "HTTP 429 для POST %s, повтор %s/%s через %.1fс (пауза запросов %.1fс)",
+                    url, rate_attempt, MAX_RATE_LIMIT_RETRIES, wait,
+                    self._fixed_pause or 0.0,
+                )
+                time.sleep(wait)
+                continue
+            if 500 <= status < 600:
+                last_error = FetchError(f"HTTP {status} для {url}")
+                attempt += 1
+                if attempt > MAX_RETRIES:
+                    break
+                retry_after = response.headers.get("Retry-After", "")
+                backoff = 2 ** (attempt - 1)
+                if retry_after.isdigit():
+                    backoff = min(max(backoff, int(retry_after)), 30)
+                logger.warning(
+                    "HTTP %s для POST %s, повтор %s/%s через %sс",
+                    status, url, attempt, MAX_RETRIES, backoff,
+                )
+                time.sleep(backoff)
+                continue
+            if status >= 400:
+                raise FetchError(f"HTTP {status} для {url}")
+            try:
+                return response.json()
+            except ValueError as exc:
+                raise FetchError(f"Некорректный JSON от {url}: {exc}") from exc
+        if isinstance(last_error, FetchError):
+            raise last_error
+        raise FetchError(f"Не удалось отправить POST {url}: {last_error}")
 
 
 _default_session: PoliteSession | None = None

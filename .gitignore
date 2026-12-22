@@ -7,3 +7,5 @@ service_account.json
 __pycache__/
 *.pyc
 .venv/
+parser/state.json
+parser/geocache.json

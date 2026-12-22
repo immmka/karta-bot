@@ -1,6 +1,7 @@
 # Запись и чтение Google Sheets через gspread-клиент из auth.py.
 import logging
 import os
+import time
 from typing import Iterable
 
 from auth import get_gspread_client
@@ -62,6 +63,34 @@ FIELD_HEADERS = {
     "notes": "notes",
     "update": "update",
 }
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    if any(marker in text for marker in ("quota", "rate limit", "too many requests", "429")):
+        return True
+    code = getattr(exc, "code", None)
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None) or getattr(response, "status", None)
+    return code == 429 or status == 429
+
+
+def _quota_retry(func, *, pause: float = 1.5, label: str = "Google Sheets"):
+    """Повторяет операцию при 429/квоте, увеличивая паузу и не роняя обход."""
+    attempts = 12
+    base = max(float(pause), 0.2)
+    for attempt in range(attempts):
+        try:
+            return func()
+        except Exception as exc:  # noqa: BLE001
+            if not _is_quota_error(exc) or attempt == attempts - 1:
+                raise
+            wait = min(base * (2 ** attempt), 60.0)
+            logger.warning(
+                "%s: квота/429 (%s), увеличиваю паузу до %.1fс и продолжаю",
+                label, exc, wait,
+            )
+            time.sleep(wait)
 
 
 def _col_letter(index: int) -> str:
@@ -167,14 +196,20 @@ class SheetsSink:
             )
         return fields
 
-    def existing_deduper(self, all_sheets: bool = True) -> Deduper:
+    def existing_deduper(self, all_sheets: bool = True, pause: float = 0.0) -> Deduper:
         """Собирает дедупер по существующим строкам, читая пачки по 50 строк."""
         spreadsheet = self._get_spreadsheet()
-        worksheets = spreadsheet.worksheets() if all_sheets else [self._get_worksheet()]
+        worksheets = _quota_retry(
+            lambda: spreadsheet.worksheets() if all_sheets else [self._get_worksheet()],
+            pause=pause,
+            label="get sheets",
+        )
         deduper = Deduper()
         for ws in worksheets:
             try:
-                fields = self._header_fields(ws)
+                fields = _quota_retry(
+                    lambda: self._header_fields(ws), pause=pause, label="get header"
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Лист %s пропущен при дедупе: %s", getattr(ws, "title", "?"), exc)
                 continue
@@ -191,7 +226,9 @@ class SheetsSink:
                 cell_range = (
                     f"{_col_letter(min_col)}{start}:{_col_letter(max_col)}{end}"
                 )
-                values = ws.get(cell_range) or []
+                values = _quota_retry(
+                    lambda: ws.get(cell_range) or [], pause=pause, label="get rows"
+                )
                 if not any(any(str(cell).strip() for cell in row) for row in values):
                     empty_chunks += 1
                     if empty_chunks >= 2:
@@ -203,30 +240,45 @@ class SheetsSink:
                     address = str(row[address_off]).strip() if len(row) > address_off else ""
                     if name or address:
                         deduper.add(name, address)
+                if pause > 0 and end < row_count:
+                    time.sleep(pause)
         logger.info("Существующие ключи для дедупа: %s", len(deduper))
         return deduper
 
-    def append(self, venues: Iterable, batch_size: int = BATCH_SIZE) -> int:
+    def append(
+        self,
+        venues: Iterable,
+        batch_size: int = BATCH_SIZE,
+        pause: float = 0.0,
+    ) -> int:
         """Добавляет строки пачками по 50, не меняя схему столбцов."""
         worksheet = self._get_worksheet()
-        fields = self._header_fields(worksheet)  # проверка схемы перед записью
+        fields = _quota_retry(
+            lambda: self._header_fields(worksheet), pause=pause, label="get header"
+        )  # проверка схемы перед записью
         total = 0
         batch: list[list[str]] = []
+
+        def write(rows: list[list[str]]) -> None:
+            _quota_retry(
+                lambda: worksheet.append_rows(
+                    rows,
+                    value_input_option="RAW",
+                    insert_data_option="INSERT_ROWS",
+                ),
+                pause=pause,
+                label="append rows",
+            )
+
         for venue in venues:
             batch.append(_row_for_fields(venue, fields))
             if len(batch) >= batch_size:
-                worksheet.append_rows(
-                    batch,
-                    value_input_option="RAW",
-                    insert_data_option="INSERT_ROWS",
-                )
+                write(batch)
                 total += len(batch)
                 batch = []
+                if pause > 0:
+                    time.sleep(pause)
         if batch:
-            worksheet.append_rows(
-                batch,
-                value_input_option="RAW",
-                insert_data_option="INSERT_ROWS",
-            )
+            write(batch)
             total += len(batch)
         return total

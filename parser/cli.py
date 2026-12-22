@@ -1,20 +1,30 @@
 # CLI и общие функции запуска парсера.
 import argparse
 import itertools
+import json
 import logging
 import os
 import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Iterable, Iterator
+
+import requests
 
 from .dedupe import Deduper
 from .filters import filter_venue
 from .http import CaptchaBlocked, RobotsDisallowed
-from .normalize import Venue, truncate
+from .normalize import Venue, clean_text, truncate
 from .sinks.sheets import BATCH_SIZE, SheetsSink
 
 logger = logging.getLogger(__name__)
 
 VALID_SOURCES = ("restoclub", "telegram")
+STATE_PATH = Path(__file__).resolve().parent / "state.json"
+BACKFILL_SAMPLE_LIMIT = 10
+DEFAULT_PROGRESS_EVERY = 10
+DEFAULT_PAUSE = 1.5
 
 
 def parse_sources(source: str | Iterable[str] | None = "all") -> list[str]:
@@ -120,9 +130,9 @@ def collect(
             logger.exception("Источник %s: ошибка: %s", src, exc)
 
 
-def _deduper_for_sink(sink: SheetsSink, graceful: bool) -> Deduper:
+def _deduper_for_sink(sink: SheetsSink, graceful: bool, pause: float = 0.0) -> Deduper:
     try:
-        return sink.existing_deduper()
+        return sink.existing_deduper(pause=pause)
     except Exception as exc:  # noqa: BLE001
         if not graceful:
             raise
@@ -230,6 +240,379 @@ def format_preview(
     return chunk_text(lines)
 
 
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _default_source_state(src: str) -> dict:
+    if src == "restoclub":
+        return {
+            "next_url_index": 0,
+            "next_page": 1,
+            "last_page": 0,
+            "done": False,
+        }
+    if src == "telegram":
+        return {
+            "next_channel_index": 0,
+            "before": None,
+            "last_id": None,
+            "channel": "",
+            "done": False,
+        }
+    return {"done": False}
+
+
+def _source_state(state: dict, src: str) -> dict:
+    sources = state.setdefault("sources", {})
+    entry = sources.get(src)
+    if not isinstance(entry, dict):
+        entry = _default_source_state(src)
+        sources[src] = entry
+    else:
+        for key, value in _default_source_state(src).items():
+            entry.setdefault(key, value)
+    return entry
+
+
+def _load_state(path: Path) -> dict | None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Не удалось прочитать чекпоинт %s: %s", path, exc)
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        logger.warning("Чекпоинт %s повреждён: %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        logger.warning("Чекпоинт %s имеет неверный формат", path)
+        return None
+    return data
+
+
+def _save_state(state: dict, path: Path) -> None:
+    state["updated_at"] = _now_iso()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Не удалось сохранить чекпоинт %s: %s", path, exc)
+
+
+def _progress_line(stats: dict, batches: int, written: int, pages: int) -> str:
+    return (
+        f"📈 Backfill: страниц={pages}, пачек={batches}, "
+        f"просмотрено={stats.get('scanned', 0)}, прошло={stats.get('accepted', 0)}, "
+        f"дублей={stats.get('duplicates', 0)}, отфильтровано={stats.get('filtered', 0)}, "
+        f"записано={written}"
+    )
+
+
+def _notify_progress(text: str) -> None:
+    chat_value = os.getenv("PARSER_PROGRESS_CHAT", "").strip()
+    token = os.getenv("TELEGRAM_TOKEN", "").strip()
+    if not chat_value or not token:
+        return
+    chat_ids = [part.strip() for part in chat_value.split(",") if part.strip()]
+    for chat_id in chat_ids:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": text[:4000]},
+                timeout=10,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Не удалось отправить прогресс в Telegram: %s", type(exc).__name__
+            )
+
+
+def _advance_checkpoint(src: str, entry: dict, event: dict) -> None:
+    if src == "restoclub":
+        page = int(event.get("page") or entry.get("next_page") or 1)
+        url_index = int(event.get("url_index") or 0)
+        entry["last_page"] = page
+        entry["last_url"] = event.get("url") or ""
+        if event.get("done"):
+            entry["done"] = True
+            entry["next_url_index"] = url_index + 1
+            entry["next_page"] = 1
+        elif event.get("has_next"):
+            entry["next_url_index"] = url_index
+            entry["next_page"] = page + 1
+        else:
+            entry["next_url_index"] = url_index + 1
+            entry["next_page"] = 1
+    elif src == "telegram":
+        ci = int(event.get("channel_index") or 0)
+        last_id = event.get("last_id")
+        entry["channel"] = event.get("channel") or entry.get("channel") or ""
+        if event.get("channel_done"):
+            entry["next_channel_index"] = ci + 1
+            entry["before"] = None
+            entry["last_id"] = None
+        else:
+            entry["next_channel_index"] = ci
+            entry["before"] = last_id
+            entry["last_id"] = last_id
+        if event.get("done"):
+            entry["done"] = True
+
+
+def _run_backfill(args, sink: SheetsSink | None = None, emit=None) -> int:
+    """Полный обход с пагинацией, чекпоинтами, паузами и записью пачками."""
+    if emit is None:
+        emit = print
+    source_arg = getattr(args, "source", "all")
+    sources = parse_sources(source_arg)
+    dry_run = bool(getattr(args, "dry_run", True))
+    resume = bool(getattr(args, "resume", False))
+
+    try:
+        batch_size = int(getattr(args, "batch", BATCH_SIZE) or BATCH_SIZE)
+    except (TypeError, ValueError):
+        batch_size = BATCH_SIZE
+    if batch_size <= 0:
+        batch_size = BATCH_SIZE
+
+    raw_pause = getattr(args, "pause", DEFAULT_PAUSE)
+    try:
+        pause = max(0.0, float(DEFAULT_PAUSE if raw_pause is None else raw_pause))
+    except (TypeError, ValueError):
+        pause = DEFAULT_PAUSE
+
+    raw_max_pages = getattr(args, "max_pages", None)
+    try:
+        max_pages = int(raw_max_pages) if raw_max_pages is not None else None
+    except (TypeError, ValueError):
+        max_pages = None
+    if max_pages is not None and max_pages <= 0:
+        max_pages = None
+
+    raw_progress = getattr(args, "progress_every", DEFAULT_PROGRESS_EVERY)
+    try:
+        progress_every = int(DEFAULT_PROGRESS_EVERY if raw_progress is None else raw_progress)
+    except (TypeError, ValueError):
+        progress_every = DEFAULT_PROGRESS_EVERY
+    if progress_every < 0:
+        progress_every = 0
+
+    raw_since = getattr(args, "since", None)
+    try:
+        since_days = int(raw_since) if raw_since is not None else None
+    except (TypeError, ValueError):
+        since_days = None
+    if since_days is not None and since_days <= 0:
+        since_days = None
+
+    raw_limit = getattr(args, "limit", None)
+    limit = None
+    if raw_limit is not None:
+        try:
+            limit_value = int(raw_limit)
+        except (TypeError, ValueError):
+            limit_value = 0
+        if limit_value > 0:
+            limit = limit_value
+
+    state_path = STATE_PATH
+    state = _load_state(state_path) if resume else None
+    if resume and state is not None:
+        if state.get("dry_run") != dry_run:
+            logger.warning(
+                "Чекпоинт %s относится к другому режиму (dry_run=%s), начинаю заново",
+                state_path, state.get("dry_run"),
+            )
+            state = None
+        else:
+            saved_source = state.get("requested_source") or state.get("source")
+            if parse_sources(saved_source) != sources:
+                logger.warning(
+                    "Чекпоинт %s для другого источника (%s), начинаю заново",
+                    state_path, saved_source,
+                )
+                state = None
+
+    if state is None:
+        state = {
+            "source": ",".join(sources),
+            "requested_source": source_arg,
+            "dry_run": dry_run,
+            "sources": {src: _default_source_state(src) for src in sources},
+            "stats": new_stats(),
+        }
+    else:
+        state["source"] = ",".join(sources)
+        state["requested_source"] = source_arg
+        state["dry_run"] = dry_run
+        if not isinstance(state.get("stats"), dict):
+            state["stats"] = new_stats()
+        for key, value in new_stats().items():
+            state["stats"].setdefault(key, value)
+        for src in sources:
+            _source_state(state, src)
+    stats = state["stats"]
+
+    try:
+        sink = sink or SheetsSink()
+        dedupe = _deduper_for_sink(sink, graceful=dry_run, pause=pause)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Backfill: не удалось подготовить дедуп: %s", exc)
+        return 1
+
+    pages = 0
+    batches = 0
+    written = 0
+    accepted_run = 0
+    failed = False
+    limit_hit = False
+    batch: list[Venue] = []
+    samples: list[Venue] = []
+
+    def flush_batch() -> None:
+        nonlocal batch, batches, written
+        if not batch:
+            return
+        records = batch
+        batch = []
+        if not dry_run:
+            added = sink.append(records, batch_size=batch_size, pause=pause)
+            written += int(added or 0)
+        batches += 1
+        if progress_every > 0 and batches % progress_every == 0:
+            line = _progress_line(stats, batches, written, pages)
+            logger.info("%s", line)
+            _notify_progress(line)
+
+    def handle_venue(venue: Venue, src: str) -> None:
+        nonlocal batch, accepted_run
+        stats["scanned"] += 1
+        _inc(stats["sources"], src)
+        ok, reason = filter_venue(venue)
+        if not ok:
+            stats["filtered"] += 1
+            _inc(stats["reasons"], reason)
+            return
+        if not dedupe.add(venue.name, venue.address):
+            stats["duplicates"] += 1
+            return
+        stats["accepted"] += 1
+        accepted_run += 1
+        _inc(stats["categories"], venue.category)
+        if len(samples) < BACKFILL_SAMPLE_LIMIT:
+            samples.append(venue)
+        batch.append(venue)
+        if len(batch) >= batch_size:
+            flush_batch()
+
+    for src in sources:
+        if limit_hit:
+            break
+        if max_pages is not None and pages >= max_pages:
+            break
+        entry = _source_state(state, src)
+        if resume and entry.get("done"):
+            logger.info("Backfill %s: источник уже завершён в чекпоинте, пропускаю", src)
+            continue
+        remaining = max_pages - pages if max_pages is not None else None
+        if remaining is not None and remaining <= 0:
+            break
+        try:
+            if src == "restoclub":
+                from .sources import restoclub
+
+                events = restoclub.iter_backfill_pages(
+                    start_url_index=int(entry.get("next_url_index", 0) or 0),
+                    start_page=int(entry.get("next_page", 1) or 1),
+                    max_pages=remaining,
+                    pause=pause,
+                )
+            elif src == "telegram":
+                from .sources import telegram
+
+                events = telegram.iter_backfill_pages(
+                    start_channel_index=int(entry.get("next_channel_index", 0) or 0),
+                    before=entry.get("before"),
+                    max_pages=remaining,
+                    pause=pause,
+                    since_days=since_days,
+                )
+            else:
+                continue
+
+            for event in events:
+                pages += 1
+                for venue in event.get("venues") or ():
+                    handle_venue(venue, src)
+                    if limit is not None and accepted_run >= limit:
+                        limit_hit = True
+                        break
+                flush_batch()
+                if limit_hit:
+                    logger.info(
+                        "Backfill: достигнут лимит записей (%s); чекпоинт страницы не сдвинут",
+                        limit,
+                    )
+                    state["stats"] = stats
+                    _save_state(state, state_path)
+                    break
+                _advance_checkpoint(src, entry, event)
+                if event.get("done"):
+                    entry["done"] = True
+                state["stats"] = stats
+                _save_state(state, state_path)
+                if max_pages is not None and pages >= max_pages:
+                    break
+        except (CaptchaBlocked, RobotsDisallowed) as exc:
+            logger.warning("Backfill %s остановлен: %s", src, exc)
+            failed = True
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Backfill %s: ошибка: %s", src, exc)
+            failed = True
+        if limit_hit:
+            break
+
+    if not failed:
+        state["stats"] = stats
+        _save_state(state, state_path)
+
+    emit("")
+    emit(format_stats(stats))
+    mode = (
+        "dry-run (запись не выполнялась)"
+        if dry_run
+        else f"записано строк: {written}"
+    )
+    emit(
+        f"Backfill {','.join(sources)}: страниц={pages}, пачек={batches}, "
+        f"{mode}, чекпоинт={state_path}"
+    )
+    if samples:
+        emit("Примеры:")
+        for line in format_venue_lines(samples):
+            emit(line)
+    else:
+        emit("Нет новых заведений после фильтров и дедупа.")
+    _notify_progress(
+        "\n".join(
+            [
+                format_stats(stats),
+                f"Backfill {','.join(sources)}: страниц={pages}, пачек={batches}, {mode}",
+            ]
+        )
+    )
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -260,8 +643,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--limit",
         type=int,
-        default=int(os.getenv("PARSER_LIMIT", "50") or "50"),
-        help="Максимум записей (0 — без ограничения)",
+        default=None,
+        help=(
+            "Максимум записей (0 — без ограничения; по умолчанию "
+            "PARSER_LIMIT/50, в --backfill без лимита)"
+        ),
     )
     parser.add_argument(
         "--since",
@@ -270,8 +656,57 @@ def main(argv: list[str] | None = None) -> int:
         metavar="DAYS",
         help="Брать сообщения Telegram не старше DAYS дней",
     )
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Полный обход с пагинацией, чекпоинтами и записью пачками",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Продолжить backfill из parser/state.json",
+    )
+    parser.add_argument(
+        "--batch",
+        type=int,
+        default=BATCH_SIZE,
+        metavar="N",
+        help=f"Размер пачки (по умолчанию {BATCH_SIZE})",
+    )
+    parser.add_argument(
+        "--pause",
+        type=float,
+        default=DEFAULT_PAUSE,
+        metavar="SEC",
+        help=f"Пауза между запросами и пачками (по умолчанию {DEFAULT_PAUSE})",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Максимум страниц за запуск backfill",
+    )
+    parser.add_argument(
+        "--progress-every",
+        type=int,
+        default=DEFAULT_PROGRESS_EVERY,
+        metavar="N",
+        help=(
+            f"Лог прогресса каждые N пачек (по умолчанию {DEFAULT_PROGRESS_EVERY}, "
+            "0 — выкл.)"
+        ),
+    )
     args = parser.parse_args(argv)
 
+    if args.backfill or args.resume:
+        return _run_backfill(args, sink=SheetsSink())
+
+    if args.limit is None:
+        try:
+            args.limit = int(os.getenv("PARSER_LIMIT", "50") or "50")
+        except ValueError:
+            args.limit = 50
     limit = args.limit if args.limit and args.limit > 0 else None
     since_days = args.since if args.since and args.since > 0 else None
     stats = new_stats()
