@@ -230,11 +230,22 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 rows.append(f"• Прочие ({len(rest)}): {rest_total}")
             return f"{title}:\n" + "\n".join(rows)
 
+        def first_value(record: dict, *keys: str) -> str:
+            """Первое непустое значение по возможным заголовкам столбца."""
+            for key in keys:
+                value = record.get(key)
+                if value not in (None, ""):
+                    return str(value)
+            return ""
+
         def region_block() -> str:
             counts = {REGION_MOSCOW: 0, REGION_NEW_MOSCOW: 0, REGION_MO: 0, REGION_UNKNOWN: 0}
             for r in records:
                 region = classify_region(
-                    str(r.get("Адрес", "")), source=str(r.get("notes", ""))
+                    first_value(r, "Адрес", " address", "address"),
+                    source=first_value(r, "notes", "Notes"),
+                    lat=r.get("lat"),
+                    lng=r.get("lng"),
                 )
                 counts[region] = counts.get(region, 0) + 1
             rows = [f"• {name}: {count}" for name, count in counts.items()]

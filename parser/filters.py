@@ -196,26 +196,85 @@ def _has_region_token(text: str, token: str) -> bool:
     ) is not None
 
 
-def classify_region(address: str, source: str = "", url: str = "") -> str:
-    """Определяет регион адреса: Москва / Новая Москва / Подмосковье / region_unknown.
+def _to_float(value) -> float | None:
+    """Приводит координату из таблицы к float; None, если значения нет."""
+    if value is None or value == "":
+        return None
+    try:
+        number = float(str(value).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
 
-    Приоритет: Новая Москва → Подмосковье (область, район, города МО) → Москва.
-    Поэтому «Москва, Московская область, Одинцовский район, …» — Подмосковье,
-    несмотря на префикс «Москва,» от источника.
+
+def _coord(value) -> float | None:
+    """Координата с нормализацией старых листов: 557704968 → 55.7704968."""
+    number = _to_float(value)
+    if number is None:
+        return None
+    while abs(number) > 180:
+        number /= 10
+    return number
+
+
+def region_by_coords(lat, lng) -> str | None:
+    """Регион по координатам для адресов без города.
+
+    Москва: lat 55.55..55.92, lng 37.30..37.90.
+    Новая Москва: lat 55.20..55.55, lng 37.00..37.60.
+    Южная полоса Москвы: lat 55.45..55.55, lng 37.30..37.90 (проверяется
+    после Новой Москвы, чтобы Троицк остался Новой Москвой).
+    Иначе — Подмосковье. Без координат (в т.ч. 0/0) — None.
+    Граница lat=55.55 отнесена к Москве (проверяется первой).
+    """
+    lat_value = _coord(lat)
+    lng_value = _coord(lng)
+    if lat_value is None or lng_value is None:
+        return None
+    if not (-90 <= lat_value <= 90 and -180 <= lng_value <= 180):
+        return None
+    if lat_value == 0 and lng_value == 0:
+        return None
+    if 55.55 <= lat_value <= 55.92 and 37.30 <= lng_value <= 37.90:
+        return REGION_MOSCOW
+    if 55.20 <= lat_value <= 55.55 and 37.00 <= lng_value <= 37.60:
+        return REGION_NEW_MOSCOW
+    if 55.45 <= lat_value <= 55.55 and 37.30 <= lng_value <= 37.90:
+        return REGION_MOSCOW
+    return REGION_MO
+
+
+def classify_region(
+    address: str,
+    source: str = "",
+    url: str = "",
+    lat=None,
+    lng=None,
+) -> str:
+    """Определяет регион: Москва / Новая Москва / Подмосковье / region_unknown.
+
+    Приоритет: текст адреса → координаты → источник по умолчанию.
+    Текстовые признаки Новой Москвы и Подмосковья важнее префикса «Москва,»,
+    поэтому «Москва, Московская область, Одинцовский район, …» — Подмосковье.
+    Если в адресе нет города, регион определяется по lat/lng.
     """
     low_addr = _low(address)
-    if not low_addr:
-        return REGION_UNKNOWN
-    if any(_has_region_token(low_addr, city) for city in OTHER_REGIONS):
-        return REGION_UNKNOWN
-    if any(_has_region_token(low_addr, marker) for marker in NEW_MOSCOW_MARKERS):
-        return REGION_NEW_MOSCOW
-    if any(_has_region_token(low_addr, marker) for marker in MO_MARKERS):
-        return REGION_MO
-    if any(_has_region_token(low_addr, city) for city in MO_CITIES):
-        return REGION_MO
-    if _has_region_token(low_addr, "москва") or _has_region_token(low_addr, "мск"):
-        return REGION_MOSCOW
+    if low_addr:
+        if any(_has_region_token(low_addr, city) for city in OTHER_REGIONS):
+            return REGION_UNKNOWN
+        if any(_has_region_token(low_addr, marker) for marker in NEW_MOSCOW_MARKERS):
+            return REGION_NEW_MOSCOW
+        if any(_has_region_token(low_addr, marker) for marker in MO_MARKERS):
+            return REGION_MO
+        if any(_has_region_token(low_addr, city) for city in MO_CITIES):
+            return REGION_MO
+        if _has_region_token(low_addr, "москва") or _has_region_token(low_addr, "мск"):
+            return REGION_MOSCOW
+    by_coords = region_by_coords(lat, lng)
+    if by_coords:
+        return by_coords
     # Для restoclub (/msk/) и московских TG-каналов регион Москва по умолчанию,
     # если другой город не указан явно.
     if _is_restoclub_msk(source, url) or _is_moscow_tg(source, url):
@@ -223,8 +282,17 @@ def classify_region(address: str, source: str = "", url: str = "") -> str:
     return REGION_UNKNOWN
 
 
-def is_allowed_region(address: str, source: str = "", url: str = "") -> bool:
-    return classify_region(address, source=source, url=url) != REGION_UNKNOWN
+def is_allowed_region(
+    address: str,
+    source: str = "",
+    url: str = "",
+    lat=None,
+    lng=None,
+) -> bool:
+    return (
+        classify_region(address, source=source, url=url, lat=lat, lng=lng)
+        != REGION_UNKNOWN
+    )
 
 
 def classify_category(
@@ -262,11 +330,16 @@ def filter_venue(venue: Venue) -> tuple[bool, str]:
         return False, "нет названия"
     if is_closure(f"{venue.name} {venue.notes}"):
         return False, "closure"
-    if not clean_text(venue.address):
-        note = clean_text(venue.notes)
-        venue.notes = f"{note}; region_unknown" if note else "region_unknown"
-        return False, "region_unknown"
-    if not is_allowed_region(venue.address, source=venue.notes):
+    if not is_allowed_region(
+        venue.address,
+        source=venue.notes,
+        lat=venue.lat,
+        lng=venue.lng,
+    ):
+        if not clean_text(venue.address):
+            note = clean_text(venue.notes)
+            venue.notes = f"{note}; region_unknown" if note else "region_unknown"
+            return False, "region_unknown"
         return False, "регион"
     if is_excluded(venue.name, venue.notes):
         return False, "исключение"
